@@ -1,0 +1,2040 @@
+﻿// ============================================================
+//  RemoteControl 控制端 (Client)  v2.0
+//  新特性: 文件浏览/上传/下载/删除/重命名/新建目录
+//          心跳保活 + 断线自动重连 / 画质帧率调节 / 参数化连接
+// ============================================================
+#define _WINSOCK_DEPRECATED_NO_WARNINGS
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <atlimage.h>
+#include <commdlg.h>
+#include <string>
+#include <vector>
+#include <deque>
+#include <cstdarg>
+#include "..\\common\\protocol.h"
+#include "android_apk_data.h"   /* 内嵌安卓被控端 APK(一键生成用, 由 temp\android\embed_apk.py 生成) */
+#include "client_shared.h"   /* 拆分后的跨模块声明 */
+#include <mmsystem.h>
+#include <gdiplus.h>
+#pragma comment(lib, "winmm.lib")
+#pragma comment(lib, "gdiplus.lib")
+#pragma comment(lib, "ole32.lib")
+
+#pragma comment(lib,"ws2_32.lib")
+#pragma comment(lib,"comdlg32.lib")
+#include <shellapi.h>
+#include <windowsx.h>
+#include <imm.h>
+#include <commctrl.h>
+#pragma comment(lib,"imm32.lib")
+#pragma comment(lib,"comctl32.lib")
+#pragma comment(lib,"shell32.lib")
+
+/* 前置声明: 下面鼠标/拖放增强块要用到(定义在文件后部) */
+void ConPrint(const char* fmt, ...);
+std::string ExtGbk2Utf8(const std::string& g);
+std::string ExtUtf8ToGbk(const std::string& u);
+
+
+
+/* ---------------- 全局状态 ---------------- */
+/* 进程共享状态 / 画面视图状态 / 录制定位状态 / kIds* 控件数组 / 通用小工具
+   已移到 client_locals.cpp, 声明见 client_shared.h */
+
+
+
+
+
+void LogLine(const char* fmt, ...);
+void PostStatus(const char* text);
+void SetConnected(bool on);
+bool SendCmdPacket(int cmd, const char* body, int len);
+bool SendClipboard(int op, const std::string& text);   /* 扩展区实现(自动 GBK->UTF-8) */
+LRESULT CALLBACK ExtCmdInProc(HWND, UINT, WPARAM, LPARAM);
+
+/* ---------------- 日志/状态 (线程安全) ---------------- */
+void LogLine(const char* fmt, ...)
+{
+	char msg[1200];
+	va_list ap;
+	va_start(ap, fmt);
+	_vsnprintf_s(msg, sizeof(msg) - 1, _TRUNCATE, fmt, ap);
+	va_end(ap);
+
+	SYSTEMTIME st;
+	GetLocalTime(&st);
+	char line[1300];
+	_snprintf_s(line, _TRUNCATE, "[%02d:%02d:%02d] %s", st.wHour, st.wMinute, st.wSecond, msg);
+
+	EnterCriticalSection(&g_state_lock);
+	g_logs.push_back(line);
+	if (g_logs.size() > 500)
+		g_logs.pop_front();
+	LeaveCriticalSection(&g_state_lock);
+
+	if (g_hwnd != NULL)
+		PostMessageA(g_hwnd, WM_APP_LOG, 0, 0);
+	OutputDebugStringA(line);
+}
+
+void PostStatus(const char* text)
+{
+	if (g_hwnd == NULL)
+		return;
+	std::string* p = new std::string(text);
+	PostMessageA(g_hwnd, WM_APP_STATUS, 0, (LPARAM)p);
+}
+
+/* ---------------- 网络发送 ---------------- */
+bool SendAll(SOCKET s, const char* data, int len)
+{
+	int sent = 0;
+	while (sent < len)
+	{
+		int n = send(s, data + sent, len - sent, 0);
+		if (n <= 0)
+			return false;
+		sent += n;
+	}
+	return true;
+}
+
+bool SendCmdPacket(int cmd, const char* body, int len)
+{
+	if (g_sock == INVALID_SOCKET)
+		return false;
+	Packet* p = PackPacket(cmd, body, len);
+	EnterCriticalSection(&g_send_lock);
+	bool ok = SendAll(g_sock, (char*)&p->header.magic, GetPacketLen(p));
+	LeaveCriticalSection(&g_send_lock);
+	free(p);
+	return ok;
+}
+
+bool SendText(int cmd, const std::string& text)
+{
+	return SendCmdPacket(cmd, text.data(), (int)text.size());
+}
+
+/* ---------------- 连接管理 ---------------- */
+void SetConnected(bool on)
+{
+	InterlockedExchange(&g_connected, on ? 1 : 0);
+	if (on)
+	{
+		InterlockedExchange(&g_need_full, 1);   /* 新连接：先要一帧整屏建立基准 */
+		InterlockedExchange(&g_frame_pending, 0);
+		g_stat_frames = 0;
+		g_stat_bytes = 0;
+		g_stat_base = GetTickCount64();
+	}
+	if (g_hwnd != NULL)
+		PostMessageA(g_hwnd, WM_APP_STATUS, 0, NULL);
+}
+
+/* v12: 记住上次成功连接的地址(同目录 client.ini) -> 下次打开自动填 */
+static char g_ini_path[MAX_PATH] = { 0 };
+static void IniPath()
+{
+	if (g_ini_path[0]) return;
+	GetModuleFileNameA(NULL, g_ini_path, MAX_PATH);
+	char* p = strrchr(g_ini_path, '\\');
+	if (p) *(p + 1) = 0;
+	strncat_s(g_ini_path, "client.ini", _TRUNCATE);
+}
+static void LoadSettings()
+{
+	IniPath();
+	char buf[128] = { 0 };
+	GetPrivateProfileStringA("conn", "ip", g_ip, buf, sizeof(buf) - 1, g_ini_path);
+	if (buf[0]) strncpy_s(g_ip, buf, _TRUNCATE);
+	int port = GetPrivateProfileIntA("conn", "port", g_port, g_ini_path);
+	if (port > 0 && port < 65536) g_port = port;
+}
+void SaveSettings()
+{
+	IniPath();
+	WritePrivateProfileStringA("conn", "ip", g_ip, g_ini_path);
+	char pb[16] = { 0 };
+	sprintf_s(pb, "%d", g_port);
+	WritePrivateProfileStringA("conn", "port", pb, g_ini_path);
+}
+
+SOCKET ConnectTo(const char* ip, int port)
+{
+	SOCKADDR_IN addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons((u_short)port);
+	addr.sin_addr.S_un.S_addr = inet_addr(ip);
+	if (addr.sin_addr.S_un.S_addr == INADDR_NONE)
+		return INVALID_SOCKET;
+
+	SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
+	if (s == INVALID_SOCKET)
+		return INVALID_SOCKET;
+
+	/* v11-fix: 原来的写法是阻塞 connect —— 连不可达地址时要等 Windows 的
+	   SYN 重试(约 21 秒)才返回，期间 UI 线程被卡住 = 用户看到的"一连接就卡死"。
+	   改成: 非阻塞 connect + select 等待 3 秒 + 期间抽空处理窗口消息(界面不冻结)。 */
+	u_long nb = 1;
+	ioctlsocket(s, FIONBIO, &nb);
+	int rc = connect(s, (SOCKADDR*)&addr, sizeof(addr));
+	if (rc == SOCKET_ERROR && WSAGetLastError() != WSAEWOULDBLOCK)
+	{
+		closesocket(s);
+		return INVALID_SOCKET;
+	}
+	if (rc == SOCKET_ERROR)
+	{
+		const ULONGLONG t0 = GetTickCount64();
+		bool ok = false;
+		while (GetTickCount64() - t0 < 3000)
+		{
+			fd_set wf, ef;
+			FD_ZERO(&wf); FD_ZERO(&ef);
+			FD_SET(s, &wf); FD_SET(s, &ef);
+			timeval tv;
+			tv.tv_sec = 0; tv.tv_usec = 50 * 1000;
+			int n = select(0, NULL, &wf, &ef, &tv);
+			if (n > 0)
+			{
+				int err = 0, elen = sizeof(err);
+				getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&err, &elen);
+				ok = (err == 0);
+				break;
+			}
+			MSG msg;
+			while (PeekMessage(&msg, NULL, 0, 0, PM_REMOVE))
+			{
+				if (msg.message == WM_QUIT) break;
+				TranslateMessage(&msg);
+				DispatchMessage(&msg);
+			}
+		}
+		if (!ok)
+		{
+			closesocket(s);
+			WSASetLastError(WSAETIMEDOUT);
+			return INVALID_SOCKET;
+		}
+	}
+	nb = 0;
+	ioctlsocket(s, FIONBIO, &nb);      /* 恢复阻塞模式(收发超时按下面设置) */
+
+	int timeout = 3000;
+	setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (char*)&timeout, sizeof(timeout));
+
+	/* 连接成功后：1 秒接收超时用于周期性检查状态 */
+	int rcvto = 1000;
+	setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char*)&rcvto, sizeof(rcvto));
+	BOOL ka = TRUE;
+	setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, (char*)&ka, sizeof(ka));
+	/* 关闭 Nagle: 键鼠小包立即发出，不再等 40ms 合并 —— 手感"跟手"的关键之一 */
+	{
+		int nodelay = 1;
+		setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (char*)&nodelay, sizeof(nodelay));
+	}
+	return s;
+}
+
+
+
+
+
+/* ============================================================
+ *  主窗口 UI
+ * ============================================================ */
+/* 统一 UI 字体: 矢量字体(微软雅黑), 避免点阵宋体中文糊/错位 */
+static HFONT g_ui_font = NULL;
+static HFONT ExtUiFont(void)
+{
+	if (g_ui_font == NULL)
+	{
+		g_ui_font = CreateFontA(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+			DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+			DEFAULT_PITCH | FF_DONTCARE, "Microsoft YaHei UI");
+		if (g_ui_font == NULL)
+			g_ui_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+	}
+	return g_ui_font;
+}
+
+
+HWND Mk(HWND parent, const char* cls, const char* text, DWORD style,
+	int x, int y, int w, int h, int id)
+{
+	HWND c = CreateWindowExA(0, cls, text, WS_CHILD | WS_VISIBLE | style,
+		x, y, w, h, parent, (HMENU)(INT_PTR)id, GetModuleHandleA(NULL), NULL);
+	if (c != NULL)
+		SendMessageA(c, WM_SETFONT, (WPARAM)ExtUiFont(), TRUE);
+	return c;
+}
+
+/* ============================================================
+ *  client_ext_top.inc —— 统一控制端扩展：控件ID / 前置声明 / 全局状态
+ * ============================================================ */
+#define IDC_TAB           1020
+#define IDC_CMD_OUT       1021
+#define IDC_CMD_IN        1022
+/* --- v6: 声音(播放到本机)开关 --- */
+#define IDC_BTN_AUDSYS    1070
+#define IDC_SLD_AUDSYS    1071
+#define IDC_BTN_AUDMIC    1072
+#define IDC_SLD_AUDMIC    1073
+#define IDC_AUD_STATUS    1074
+#define IDC_BTN_RUN       1023
+#define IDC_BTN_CLEAR     1024
+#define IDC_BTN_HELP      1025
+#define IDC_BTN_SNAP      1026
+#define IDC_BTN_LOCATE    1027
+#define IDC_BTN_CLIPGET   1028
+#define IDC_BTN_CLIPSET   1029
+#define IDC_BTN_SYSINFO   1030
+#define IDC_BTN_CAM       1080   /* v7: 摄像头独立小窗口开关 */
+#define IDC_EDIT_RECSEC   1031
+#define IDC_BTN_RECSTART  1032
+#define IDC_BTN_RECSTOP   1033
+#define IDC_EDIT_RECOUT   1034
+#define IDC_BTN_RECSAVE   1035
+#define IDC_BTN_RECPLAY   1036
+#define IDC_CHK_MOUSE     1037
+#define IDC_CHK_CLIPSYNC  1081   /* v9: 剪贴板自动同步开关 */
+/* v10: 画面铺展比例 / 全屏 */
+#define IDC_BTN_FITFILL    1082   /* 铺满窗口(拉伸, 不留黑边) */
+#define IDC_BTN_FITADAPT   1083   /* 适应窗口(等比, 保留黑边) */
+#define IDC_BTN_FULLSCREEN 1084   /* 全屏切换 (F11) */
+#define IDC_BTN_ZOOMIN     1085   /* 画面放大 +10% */
+#define IDC_BTN_ZOOMOUT    1086   /* 画面缩小 -10% */
+#define IDC_BTN_ZOOM100    1087   /* 1:1 原始尺寸 */
+#define IDC_LBL_VIEWMODE   1088   /* 当前铺展模式文本 */
+#define IDC_BTN_PANEL      1089   /* 收起/展开右侧面板 */
+#define IDC_CHK_CLIPFILE   1090   /* v14: 剪贴板文件同步(独立开关, 默认关) */
+#define IDC_CHK_KEY       1038
+#define IDC_EDIT_CLIPTXT  1039
+#define IDC_BTN_CLIPCLR   1040
+#define IDC_TOOL_OUT      1041
+#define IDC_BTN_SNAPSAVE  1042
+#define IDC_LBL_PATH      1043
+#define IDC_LBL_NAME      1044
+#define IDC_CMD_TIP       1045
+#define IDC_REC_TIP       1046
+#define IDC_TOOL_TIP      1047
+#define IDC_REC_STATUS    1048
+#define IDC_BTN_RECCLEAR  1049
+#define IDC_PAGEBTN0      1060
+#define IDC_PAGEBTN1      1061
+#define IDC_PAGEBTN2      1062
+#define IDC_PAGEBTN3      1063
+#define WM_APP_CONSOLE    (WM_APP + 5)
+
+#define WM_APP_SETPAGE    (WM_APP + 9)   /* wParam=页号: 供外部/测试切换页 */
+
+/* 扩展页: 0=文件 1=命令行 2=键鼠录制 3=工具 */
+enum { EXT_PAGE_FILES = 0, EXT_PAGE_CMD = 1, EXT_PAGE_REC = 2, EXT_PAGE_TOOL = 3 };
+
+static bool ExtOnCommand(HWND hwnd, int id, int code);
+static bool ExtOnNotify(HWND hwnd, LPARAM lParam);
+static void ExtCreateControls(HWND hwnd);
+static void ExtLayout(HWND hwnd);
+static void ExtSetPage(HWND hwnd, int page);
+static void ExtOnConnected(HWND hwnd);
+
+/* ---- 扩展全局状态 ---- */
+static HWND g_ext_tab = NULL;
+static HWND g_ext_pagebtn[4] = { NULL, NULL, NULL, NULL };
+static int  g_ext_page = EXT_PAGE_FILES;
+
+/* ============================================================
+ *  client_ext.inc —— 统一控制端扩展实现
+ *  (Tab 面板 / 命令行控制台 / 截图 / 定位 / 键鼠录制 / 剪贴板 / 系统信息)
+ * ============================================================ */
+#include <commctrl.h>
+#pragma comment(lib, "comctl32.lib")
+
+
+void ConPush(const std::string& s);
+void ConPrint(const char* fmt, ...);
+
+/* ============================================================
+ *  音频回传播放 (waveOut): 系统声音 + 麦克风 双播放器
+ *    audio -> CMD_AUDIO/CMD_AUDIO_FRAME/CMD_AUDIO_RES
+ *    mic   -> CMD_MIC  /CMD_MIC_FRAME  /CMD_MIC_RES
+ *  两者各自独立 waveOut 设备, 可同时播放; 由控制端命令选择
+ * ============================================================ */
+
+
+
+
+
+
+
+
+/* 按收到的格式打开/切换 waveOut 设备 */
+
+/* 播放一块 PCM(16bit) */
+/* 发送音频控制请求 */
+
+
+/* 目标是否本机(本机回环时自动开声音会导致扬声器->采集->播放死循环啸叫) */
+
+
+
+
+
+
+
+/* 收包入口: 系统声音 */
+void AudioPlayFrame(const char* pcm, int bytes, int rate, int ch) { SndPlay(SndSys(), pcm, bytes, rate, ch); }
+void MicPlayFrame(const char* pcm, int bytes, int rate, int ch)   { SndPlay(SndMic(), pcm, bytes, rate, ch); }
+
+
+/* ---------------- 截图: 保存当前远程画面 ---------------- */
+static int ExtGetEncoderClsid(const WCHAR* mime, CLSID* clsid)
+{
+	UINT num = 0, size = 0;
+	int found = -1;
+	Gdiplus::GetImageEncodersSize(&num, &size);
+	if (size == 0) return -1;
+	Gdiplus::ImageCodecInfo* info = (Gdiplus::ImageCodecInfo*)malloc(size);
+	if (info == NULL) return -1;
+	Gdiplus::GetImageEncoders(num, size, info);
+	for (UINT i = 0; i < num; ++i)
+	{
+		if (wcscmp(info[i].MimeType, mime) == 0) { *clsid = info[i].Clsid; found = (int)i; break; }
+	}
+	free(info);
+	return found;
+}
+/* path 为空 → 程序目录 rc_shot_年月日_时分秒.jpg */
+std::string ExtSaveShot(const std::string& pathIn)
+{
+	std::string path = ExtTrim(pathIn);
+	if (path.empty())
+	{
+		SYSTEMTIME st;
+		GetLocalTime(&st);
+		char name[160];
+		_snprintf_s(name, _TRUNCATE, "\\rc_shot_%04d%02d%02d_%02d%02d%02d.jpg",
+			st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+		path = ExtExeDir() + name;
+	}
+	bool png = false;
+	size_t dot = path.find_last_of('.');
+	if (dot != std::string::npos && ExtLower(path.substr(dot + 1)) == "png")
+		png = true;
+
+	EnterCriticalSection(&g_state_lock);
+	bool ok = false;
+	if (!g_image.IsNull() && g_image.GetWidth() > 0)
+	{
+		HBITMAP hb = (HBITMAP)g_image;
+		Gdiplus::Bitmap bmp(hb, NULL);
+		CLSID clsid;
+		if (ExtGetEncoderClsid(png ? L"image/png" : L"image/jpeg", &clsid) >= 0)
+		{
+			std::wstring wp = ExtA2W(path);
+			ok = (bmp.Save(wp.c_str(), &clsid, NULL) == Gdiplus::Ok);
+		}
+	}
+	LeaveCriticalSection(&g_state_lock);
+	if (!ok) { ConPrint("  截图失败: 还没有画面(请先连接被控端并等待第一帧)"); return std::string(); }
+	ConPrint("  已保存截图: %s", path.c_str());
+	LogLine("截图已保存: %s", path.c_str());
+	return path;
+}
+
+/* ASCII 文本 → 逐字符按键(中文请用 clip set + 远端 Ctrl+V) */
+
+/* ---------------- 键鼠录制: 接收/保存/回放 ---------------- */
+
+
+
+
+/* ============================================================
+ *  设备列表 (历史设备 / 在线探测 / 局域网嗅探)
+ *  - 历史设备持久化: %APPDATA%\RemoteControl\devices.txt
+ *    行格式: ip|port|last_connect_unix|备注名
+ *  - 在线探测: TCP 连接被控端端口(非阻塞 + select 精确超时)
+ *  - 局域网嗅探: UDP 广播 RC_DISCOVER_V1 -> 被控端单播回 DiscReply
+ *  - 网段扫描: 并发 TCP 扫描 x.x.x.1-254
+ * ============================================================ */
+#include <time.h>
+
+std::vector<DeviceInfo> g_devs;
+CRITICAL_SECTION g_dev_lock;
+volatile LONG g_dev_lock_ready = 0;
+volatile LONG g_dev_headless = 0;     /* --dev 无头模式 */
+volatile LONG g_sweep_next = 0;
+volatile LONG g_sweep_found = 0;
+std::string   g_sweep_prefix;
+int           g_sweep_port = 9999;
+int           g_sweep_to = 200;
+
+
+/* 输出: GUI 走控制台, 无头模式走 stdout */
+
+
+/* 需持有 g_dev_lock */
+
+
+/* 需持有 g_dev_lock */
+
+/* 发现/新增设备(线程安全)。proto>0 表示来自嗅探回包(记录主机名) */
+
+/* 连接成功时更新最后连接时间 */
+
+/* TCP 在线探测: 返回延迟 ms, 失败 -1 */
+
+/* 解析 "ip[:port]" / "序号" -> ip, port。 返回 false 表示解析失败 */
+
+/* 打印设备表(results 为探测后的延迟, -2 表示未探测) */
+
+/* 本机所在网段前缀(如 192.168.1), 取不到返回空 */
+
+/* UDP 广播嗅探: 返回发现数量 */
+
+
+/* 并发扫描网段 x.x.x.1-254, 返回发现数量 */
+
+/* 切换到指定设备(复用现有连接/重连流程) */
+
+
+
+/* 无头模式: client.exe --dev "<子命令>" (自动去掉命令行引号) */
+
+
+
+
+
+/* ---------------- 工具页专用 ID ---------------- */
+#define IDC_BTN_TOOLLOCATE   1050
+#define IDC_BTN_TOOLSYSINFO  1051
+#define IDC_BTN_TOOLCLIPGET  1052
+#define IDC_REC_LBL          1053
+#define IDC_CLIP_LBL         1054
+#define IDC_BTN_GENAPK       1055   /* 生成安卓被控端 APK */
+
+/* ============================================================
+ *  v9: 剪贴板同步虚拟通道 — 全局状态(定义在此以便 UI 回调使用)
+ * ============================================================ */
+CRITICAL_SECTION g_cclip_lock;
+LONG   g_cclip_auto = 1;        /* 自动双向同步开关(UI) */
+LONG   g_cclip_hold = 0;        /* 正在写本机剪贴板(抑制上报, 防回环) */
+LONG   g_cclip_ready = 0;       /* 双方 HELLO 完成 */
+DWORD  g_cclip_last_seq = 0;
+int    g_cclip_peer_fmt = 0;
+std::vector<ClipFileDesc> g_cclip_peer_files;
+ClipMsg g_cclip_peer_offer = { 0 };
+std::vector<std::string>  g_cclip_local_files;
+
+void CClipOfferSelf(void);      /* 前置声明(实现在回包处理区) */
+
+
+static void ExtShowIds(HWND hwnd, const int* ids, int cnt, bool show)
+{
+	for (int i = 0; i < cnt; ++i)
+	{
+		HWND c = GetDlgItem(hwnd, ids[i]);
+		if (c != NULL)
+		{
+			ShowWindow(c, show ? SW_SHOW : SW_HIDE);
+			/* 页内控件与 Tab 控件是同父兄弟: 必须把当前页控件提到 Z 序最上层,
+			   否则会被 SysTabControl32 盖住(矩形不重叠也会“看不见按钮”) */
+			if (show)
+				SetWindowPos(c, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+		}
+	}
+}
+
+static void ExtCreateControls(HWND hwnd)
+{
+	INITCOMMONCONTROLSEX icc;
+	icc.dwSize = sizeof(icc);
+	icc.dwICC = ICC_TAB_CLASSES;
+	InitCommonControlsEx(&icc);
+
+	/* 页签改用自控按钮(不再用 SysTabControl32), 文字/位置/字体完全可控 */
+	g_ext_tab = NULL;
+	{
+		const char* pgnames[4] = { "文件操作", "命令行", "键鼠录制", "工具" };
+		for (int i = 0; i < 4; ++i)
+		{
+			DWORD st = BS_AUTOCHECKBOX | BS_PUSHLIKE | WS_TABSTOP;
+			if (i == 0)
+				st |= WS_GROUP;
+			g_ext_pagebtn[i] = Mk(hwnd, "BUTTON", pgnames[i], st, 0, 0, 80, 24, IDC_PAGEBTN0 + i);
+		}
+	}
+
+	/* 命令行页 */
+	Mk(hwnd, "EDIT", "", WS_BORDER | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
+		0, 0, 100, 100, IDC_CMD_OUT);
+	Mk(hwnd, "EDIT", "", WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, 0, 0, 100, 22, IDC_CMD_IN);
+	Mk(hwnd, "BUTTON", "执行", BS_DEFPUSHBUTTON, 0, 0, 70, 24, IDC_BTN_RUN);
+	Mk(hwnd, "BUTTON", "清空", BS_PUSHBUTTON, 0, 0, 70, 24, IDC_BTN_CLEAR);
+	Mk(hwnd, "BUTTON", "帮助", BS_PUSHBUTTON, 0, 0, 70, 22, IDC_BTN_HELP);
+	Mk(hwnd, "STATIC", "示例: help / locate / shot / sysinfo / clip get / ls / get 远端文件 / rec 10",
+		0, 0, 0, 100, 20, IDC_CMD_TIP);
+
+	/* 键鼠录制页 */
+	Mk(hwnd, "STATIC", "录制时长(秒):", 0, 0, 0, 90, 18, IDC_REC_LBL);
+	Mk(hwnd, "EDIT", "10", WS_BORDER | ES_NUMBER, 0, 0, 50, 22, IDC_EDIT_RECSEC);
+	HWND ck1 = Mk(hwnd, "BUTTON", "鼠标", BS_AUTOCHECKBOX, 0, 0, 60, 20, IDC_CHK_MOUSE);
+	HWND ck2 = Mk(hwnd, "BUTTON", "键盘", BS_AUTOCHECKBOX, 0, 0, 60, 20, IDC_CHK_KEY);
+	SendMessageA(ck1, BM_SETCHECK, BST_CHECKED, 0);
+	SendMessageA(ck2, BM_SETCHECK, BST_CHECKED, 0);
+	Mk(hwnd, "BUTTON", "开始录制", BS_PUSHBUTTON, 0, 0, 96, 26, IDC_BTN_RECSTART);
+	Mk(hwnd, "BUTTON", "停止", BS_PUSHBUTTON, 0, 0, 62, 26, IDC_BTN_RECSTOP);
+	Mk(hwnd, "BUTTON", "回放", BS_PUSHBUTTON, 0, 0, 62, 26, IDC_BTN_RECPLAY);
+	Mk(hwnd, "BUTTON", "保存文件", BS_PUSHBUTTON, 0, 0, 62, 26, IDC_BTN_RECSAVE);
+	Mk(hwnd, "BUTTON", "清空", BS_PUSHBUTTON, 0, 0, 62, 24, IDC_BTN_RECCLEAR);
+	Mk(hwnd, "STATIC", "状态: 空闲", 0, 0, 0, 100, 18, IDC_REC_STATUS);
+	Mk(hwnd, "EDIT", "", WS_BORDER | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
+		0, 0, 100, 100, IDC_EDIT_RECOUT);
+	Mk(hwnd, "STATIC", "录制期间被控端采样鼠标/键盘，结束后数据一次性回传。",
+		0, 0, 0, 100, 18, IDC_REC_TIP);
+
+	/* 工具页 */
+	Mk(hwnd, "BUTTON", "截图并保存", BS_PUSHBUTTON, 0, 0, 90, 26, IDC_BTN_SNAPSAVE);
+	Mk(hwnd, "BUTTON", "定位光标", BS_PUSHBUTTON, 0, 0, 90, 26, IDC_BTN_TOOLLOCATE);
+	Mk(hwnd, "BUTTON", "系统信息", BS_PUSHBUTTON, 0, 0, 90, 26, IDC_BTN_TOOLSYSINFO);
+	Mk(hwnd, "BUTTON", "读剪贴板", BS_PUSHBUTTON, 0, 0, 90, 26, IDC_BTN_TOOLCLIPGET);
+	Mk(hwnd, "BUTTON", "清空剪贴板", BS_PUSHBUTTON, 0, 0, 90, 26, IDC_BTN_CLIPCLR);
+	Mk(hwnd, "BUTTON", "生成安卓被控端", BS_PUSHBUTTON, 0, 0, 90, 26, IDC_BTN_GENAPK);
+	Mk(hwnd, "STATIC", "剪贴板内容(可编辑后写入被控端):", 0, 0, 0, 100, 18, IDC_CLIP_LBL);
+	Mk(hwnd, "EDIT", "", WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL, 0, 0, 100, 56, IDC_EDIT_CLIPTXT);
+	Mk(hwnd, "BUTTON", "写入被控端剪贴板", BS_PUSHBUTTON, 0, 0, 140, 26, IDC_BTN_CLIPSET);
+	Mk(hwnd, "EDIT", "", WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
+		0, 0, 100, 100, IDC_TOOL_OUT);
+	HWND ckClip = Mk(hwnd, "BUTTON", "剪贴板同步: 文字/图片(双向)", BS_AUTOCHECKBOX, 0, 0, 250, 20, IDC_CHK_CLIPSYNC);
+	SendMessageA(ckClip, BM_SETCHECK, BST_CHECKED, 0);
+	/* 文件同步单独一个开关: 默认关 —— 开着会把被控端自己的 Ctrl+C/V 抢掉 */
+	HWND ckClipFile = Mk(hwnd, "BUTTON", "剪贴板同步: 文件(复制文件也互通)", BS_AUTOCHECKBOX, 0, 0, 250, 20, IDC_CHK_CLIPFILE);
+	SendMessageA(ckClipFile, BM_SETCHECK, BST_UNCHECKED, 0);
+	/* v10: 画面铺展比例 / 全屏 */
+	Mk(hwnd, "BUTTON", "铺满窗口", BS_PUSHBUTTON, 0, 0, 90, 24, IDC_BTN_FITFILL);
+	Mk(hwnd, "BUTTON", "适应窗口", BS_PUSHBUTTON, 0, 0, 90, 24, IDC_BTN_FITADAPT);
+	Mk(hwnd, "BUTTON", "全屏 F11", BS_PUSHBUTTON, 0, 0, 90, 24, IDC_BTN_FULLSCREEN);
+	Mk(hwnd, "BUTTON", "放大 +", BS_PUSHBUTTON, 0, 0, 90, 24, IDC_BTN_ZOOMIN);
+	Mk(hwnd, "BUTTON", "缩小 -", BS_PUSHBUTTON, 0, 0, 90, 24, IDC_BTN_ZOOMOUT);
+	Mk(hwnd, "BUTTON", "1:1", BS_PUSHBUTTON, 0, 0, 90, 24, IDC_BTN_ZOOM100);
+	Mk(hwnd, "STATIC", "画面: 适应窗口", SS_LEFT, 0, 0, 100, 18, IDC_LBL_VIEWMODE);
+	Mk(hwnd, "BUTTON", "收起面板", BS_PUSHBUTTON, 0, 0, 92, 24, IDC_BTN_PANEL);
+	Mk(hwnd, "STATIC", "提示: 定位会在画面上画红色十字; 截图默认存到程序目录 rc_shot_时间.jpg",
+		0, 0, 0, 100, 18, IDC_TOOL_TIP);
+
+	/* 顶部快捷工具条 (常驻) */
+
+	Mk(hwnd, "BUTTON", "截图并保存", BS_PUSHBUTTON, 0, 0, 96, 24, IDC_BTN_SNAP);
+
+	Mk(hwnd, "BUTTON", "定位光标", BS_PUSHBUTTON, 0, 0, 96, 24, IDC_BTN_LOCATE);
+
+	Mk(hwnd, "BUTTON", "读取剪贴板", BS_PUSHBUTTON, 0, 0, 96, 24, IDC_BTN_CLIPGET);
+
+	Mk(hwnd, "BUTTON", "系统信息", BS_PUSHBUTTON, 0, 0, 96, 24, IDC_BTN_SYSINFO);
+
+	Mk(hwnd, "BUTTON", "摄像头", BS_PUSHBUTTON, 0, 0, 96, 24, IDC_BTN_CAM);
+
+
+
+	/* 命令输入框子类化: 上/下键翻历史 */
+	ExtConsoleHook(hwnd);
+
+	ConPrint("控制端已启动。输入 help 查看全部命令。");
+	ExtSetPage(hwnd, EXT_PAGE_FILES);
+}
+
+/* ---------------- 页面切换 ---------------- */
+static void ExtSetPage(HWND hwnd, int page)
+{
+	if (page < 0 || page > 3)
+		page = 0;
+	g_ext_page = page;
+	const bool panelOn = (InterlockedCompareExchange(&g_panel_collapsed, 0, 0) == 0);
+	ExtShowIds(hwnd, kIdsFiles, _countof(kIdsFiles), panelOn && page == EXT_PAGE_FILES);
+	ExtShowIds(hwnd, kIdsCmd, _countof(kIdsCmd), panelOn && page == EXT_PAGE_CMD);
+	ExtShowIds(hwnd, kIdsRec, _countof(kIdsRec), panelOn && page == EXT_PAGE_REC);
+	ExtShowIds(hwnd, kIdsTool, _countof(kIdsTool), panelOn && page == EXT_PAGE_TOOL);
+	ExtShowIds(hwnd, kIdsAud, _countof(kIdsAud), panelOn && page == EXT_PAGE_TOOL);
+	for (int i = 0; i < 4; ++i)
+		if (g_ext_pagebtn[i] != NULL && !panelOn)
+			ShowWindow(g_ext_pagebtn[i], SW_HIDE);
+	for (int i = 0; i < 4; ++i)
+		if (g_ext_pagebtn[i] != NULL)
+			SendMessageA(g_ext_pagebtn[i], BM_SETCHECK,
+				(WPARAM)((i == page) ? BST_CHECKED : BST_UNCHECKED), 0);
+	ExtLayout(hwnd);
+	if (page == EXT_PAGE_FILES)
+		FillFileList();
+	else if (page == EXT_PAGE_CMD)
+		SetFocus(GetDlgItem(hwnd, IDC_CMD_IN));
+	ExtConsoleRefresh(hwnd);
+}
+
+/* ============================================================
+ *  v10: 画面铺展比例 / 全屏模式
+ * ============================================================ */
+static void Layout(HWND hwnd);       /* 前置声明: 定义在后面 */
+
+static void ViewNotifyResize()
+{
+	InterlockedExchange(&g_need_full_render, 1);
+	if (g_view != NULL)
+	{
+		InvalidateRect(g_view, NULL, TRUE);
+		UpdateWindow(g_view);
+	}
+}
+
+static void ExtUpdateViewModeText(HWND hwnd)
+{
+	const LONG fit = InterlockedCompareExchange(&g_view_fit, 0, 0);
+	const LONG zoom = InterlockedCompareExchange(&g_view_zoom, 0, 0);
+	char t[96];
+	if (fit == 1)
+		_snprintf_s(t, _TRUNCATE, "画面: 铺满窗口(拉伸到满, 无黑边)");
+	else if (fit == 2)
+		_snprintf_s(t, _TRUNCATE, "画面: 手动缩放 %d%%", (int)zoom);
+	else
+		_snprintf_s(t, _TRUNCATE, "画面: 适应窗口(等比, 有黑边)");
+	SetWindowTextA(GetDlgItem(hwnd, IDC_LBL_VIEWMODE), t);
+}
+
+/* mode: -1=只调百分比  0=适应  1=铺满  2=手动百分比 */
+void ExtSetFitMode(HWND hwnd, LONG mode, int zoomDelta)
+{
+	char t[96];
+	if (zoomDelta != 0)
+	{
+		LONG z = InterlockedCompareExchange(&g_view_zoom, 0, 0) + zoomDelta;
+		if (z < 20) z = 20;
+		if (z > 400) z = 400;
+		InterlockedExchange(&g_view_zoom, z);
+		InterlockedExchange(&g_view_fit, 2);
+		_snprintf_s(t, _TRUNCATE, "  画面缩放: %d%%", (int)z);
+	}
+	else
+	{
+		if (mode >= 0)
+			InterlockedExchange(&g_view_fit, mode);
+		if (mode == 2)
+			InterlockedExchange(&g_view_zoom, 100);
+		const LONG fit = InterlockedCompareExchange(&g_view_fit, 0, 0);
+		if (fit == 1)
+			_snprintf_s(t, _TRUNCATE, "  画面铺展: 铺满窗口(拉伸, 无黑边)");
+		else if (fit == 2)
+			_snprintf_s(t, _TRUNCATE, "  画面铺展: 原始尺寸 1:1");
+		else
+			_snprintf_s(t, _TRUNCATE, "  画面铺展: 适应窗口(等比, 保留黑边)");
+	}
+	ExtUpdateViewModeText(hwnd);
+	ViewNotifyResize();
+	ConPrint("%s", t);
+}
+
+void ExtSetFullScreen(HWND hwnd, bool on)
+{
+	if (hwnd == NULL)
+		return;
+	const bool cur = (InterlockedCompareExchange(&g_fullscreen, 0, 0) != 0);
+	if (on == cur)
+		return;
+	if (on)
+	{
+		memset(&g_fs_wp, 0, sizeof(g_fs_wp));
+		g_fs_wp.length = sizeof(WINDOWPLACEMENT);
+		GetWindowPlacement(hwnd, &g_fs_wp);
+		g_fs_count = 0;
+		for (HWND c = GetWindow(hwnd, GW_CHILD); c != NULL && g_fs_count < RC_FS_MAXWND; c = GetWindow(c, GW_HWNDNEXT))
+		{
+			if (c == g_view)
+				continue;
+			g_fs_saved[g_fs_count++] = c;
+			ShowWindow(c, SW_HIDE);
+		}
+		LONG_PTR st = GetWindowLongPtrA(hwnd, GWL_STYLE);
+		SetWindowLongPtrA(hwnd, GWL_STYLE,
+			(st & ~(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) | WS_POPUP);
+		HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+		MONITORINFO mi;
+		memset(&mi, 0, sizeof(mi));
+		mi.cbSize = sizeof(MONITORINFO);
+		if (GetMonitorInfoA(mon, &mi))
+		{
+			SetWindowPos(hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
+			             mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
+			             SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+		}
+		InterlockedExchange(&g_fullscreen, 1);
+		Layout(hwnd);
+		SetFocus(g_view);
+		ConPrint("  已进入全屏模式: 远程画面铺满整个屏幕 (按 F11 或 Esc 退出)");
+	}
+	else
+	{
+		InterlockedExchange(&g_fullscreen, 0);
+		LONG_PTR st = GetWindowLongPtrA(hwnd, GWL_STYLE);
+		SetWindowLongPtrA(hwnd, GWL_STYLE, (st & ~WS_POPUP) | WS_OVERLAPPEDWINDOW);
+		SetWindowPos(hwnd, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+		if (g_fs_wp.length == sizeof(WINDOWPLACEMENT))
+		{
+			SetWindowPlacement(hwnd, &g_fs_wp);
+			g_fs_wp.length = 0;
+		}
+		for (int i = 0; i < g_fs_count; ++i)
+			ShowWindow(g_fs_saved[i], SW_SHOW);
+		g_fs_count = 0;
+		ExtSetPage(hwnd, g_ext_page);   /* 恢复: 当前页可见, 其余页隐藏 */
+		Layout(hwnd);
+		ExtLayout(hwnd);
+		ConPrint("  已退出全屏模式");
+	}
+	ViewNotifyResize();
+}
+
+/* ---------------- 布局 ---------------- */
+/* ---------------- v6: 声音(在被控端采集, 播放到本机) 开关 UI ---------------- */
+void ExtAudioBtnText(char* out, int n, SndOut* P, const char* what)
+{
+	int on = InterlockedCompareExchange((volatile LONG*)&P->on, 1, 1);
+	_snprintf_s(out, n, _TRUNCATE, "%s: %s", what, on ? "开" : "关");
+}
+static void ExtAudioUpdateUI(HWND hwnd)
+{
+	if (GetDlgItem(hwnd, IDC_BTN_AUDSYS) == NULL) return;
+	char b1[64], b2[64];
+	ExtAudioBtnText(b1, sizeof(b1), &g_sndSys, "系统声音(被控端→本机)");
+	ExtAudioBtnText(b2, sizeof(b2), &g_sndMic, "麦克风(被控端→本机)");
+	SetWindowTextA(GetDlgItem(hwnd, IDC_BTN_AUDSYS), b1);
+	SetWindowTextA(GetDlgItem(hwnd, IDC_BTN_AUDMIC), b2);
+	SendMessageA(GetDlgItem(hwnd, IDC_SLD_AUDSYS), TBM_SETPOS, TRUE, g_sndSys.vol);
+	SendMessageA(GetDlgItem(hwnd, IDC_SLD_AUDMIC), TBM_SETPOS, TRUE, g_sndMic.vol);
+	char st[160];
+	_snprintf_s(st, _TRUNCATE, "音量: 系统声音 %d%% / 麦克风 %d%%   (被控端采集增益用 audio gain / mic gain)",
+		g_sndSys.vol, g_sndMic.vol);
+	SetWindowTextA(GetDlgItem(hwnd, IDC_AUD_STATUS), st);
+}
+void ExtAudioToggle(SndOut* P, HWND hwnd)
+{
+	if (InterlockedCompareExchange((volatile LONG*)&P->on, 1, 1))
+		SndStop(P);
+	else
+		SndStart(P, 0);
+	ExtAudioUpdateUI(hwnd);
+}
+static void ExtLayout(HWND hwnd)
+{
+	RECT rc;
+	GetClientRect(hwnd, &rc);
+	int cx = rc.right, cy = rc.bottom;
+	const int SBH = 22;
+	int px = cx - 340;
+	int cyu = cy - SBH;
+	if (px < 150)
+		px = 150;
+	int TW = cx - px - 10;
+	if (TW < 140)
+		TW = 140;
+
+	/* --- 页签条: 4 个自控按钮, 位置/宽度全由这里算, 绝不重叠 --- */
+	const int TBH = 26;
+	int tbw = (TW - 10) / 4;
+	if (tbw < 30)
+		tbw = 30;
+	for (int i = 0; i < 4; ++i)
+		if (g_ext_pagebtn[i] != NULL)
+			MoveWindow(g_ext_pagebtn[i], px + 4 + tbw * i, 44, tbw, TBH, TRUE);
+
+	/* --- 页面客户区: 固定公式(不再依赖 Tab 控件估算矩形) --- */
+	int x0 = px + 4;
+	int y0 = 44 + TBH + 4;
+	int w = TW - 8;
+	int h = (cyu - y0) - 6;
+	if (w < 60)
+		w = 60;
+	if (h < 60)
+		h = 60;
+
+	/* 命令行页 */
+	MoveWindow(GetDlgItem(hwnd, IDC_CMD_OUT), x0, y0, w, h - 56, TRUE);
+	MoveWindow(GetDlgItem(hwnd, IDC_CMD_IN), x0, y0 + h - 50, w - 154, 24, TRUE);
+	MoveWindow(GetDlgItem(hwnd, IDC_BTN_RUN), x0 + w - 146, y0 + h - 50, 70, 24, TRUE);
+	MoveWindow(GetDlgItem(hwnd, IDC_BTN_CLEAR), x0 + w - 72, y0 + h - 50, 70, 24, TRUE);
+	MoveWindow(GetDlgItem(hwnd, IDC_BTN_HELP), x0, y0 + h - 22, 70, 20, TRUE);
+	MoveWindow(GetDlgItem(hwnd, IDC_CMD_TIP), x0 + 76, y0 + h - 22, w - 76, 20, TRUE);
+
+	/* 录制页 */
+	MoveWindow(GetDlgItem(hwnd, IDC_REC_LBL), x0, y0 + 2, 90, 18, TRUE);
+	MoveWindow(GetDlgItem(hwnd, IDC_EDIT_RECSEC), x0 + 92, y0, 50, 22, TRUE);
+	MoveWindow(GetDlgItem(hwnd, IDC_CHK_MOUSE), x0 + 150, y0 + 2, 60, 20, TRUE);
+	MoveWindow(GetDlgItem(hwnd, IDC_CHK_KEY), x0 + 214, y0 + 2, 60, 20, TRUE);
+	MoveWindow(GetDlgItem(hwnd, IDC_BTN_RECSTART), x0, y0 + 30, 96, 26, TRUE);
+	MoveWindow(GetDlgItem(hwnd, IDC_BTN_RECSTOP), x0 + 100, y0 + 30, 62, 26, TRUE);
+	MoveWindow(GetDlgItem(hwnd, IDC_BTN_RECPLAY), x0 + 166, y0 + 30, 62, 26, TRUE);
+	MoveWindow(GetDlgItem(hwnd, IDC_BTN_RECSAVE), x0 + 232, y0 + 30, 62, 26, TRUE);
+	MoveWindow(GetDlgItem(hwnd, IDC_BTN_RECCLEAR), x0, y0 + 62, 62, 24, TRUE);
+	MoveWindow(GetDlgItem(hwnd, IDC_REC_STATUS), x0 + 70, y0 + 65, w - 70, 18, TRUE);
+	MoveWindow(GetDlgItem(hwnd, IDC_EDIT_RECOUT), x0, y0 + 92, w, h - 116, TRUE);
+	MoveWindow(GetDlgItem(hwnd, IDC_REC_TIP), x0, y0 + h - 20, w, 18, TRUE);
+
+	/* 工具页 */
+	int bw = (w - 8) / 3;
+	if (bw < 60) bw = 60;
+	MoveWindow(GetDlgItem(hwnd, IDC_BTN_SNAPSAVE), x0, y0, bw, 26, TRUE);
+	MoveWindow(GetDlgItem(hwnd, IDC_BTN_TOOLLOCATE), x0 + bw + 4, y0, bw, 26, TRUE);
+	MoveWindow(GetDlgItem(hwnd, IDC_BTN_TOOLSYSINFO), x0 + (bw + 4) * 2, y0, bw, 26, TRUE);
+	MoveWindow(GetDlgItem(hwnd, IDC_BTN_TOOLCLIPGET), x0, y0 + 30, bw, 26, TRUE);
+	MoveWindow(GetDlgItem(hwnd, IDC_BTN_CLIPCLR), x0 + bw + 4, y0 + 30, bw, 26, TRUE);
+	MoveWindow(GetDlgItem(hwnd, IDC_BTN_GENAPK), x0 + (bw + 4) * 2, y0 + 30, bw, 26, TRUE);
+	/* 声音开关(懒创建, 只创建一次) */
+	if (GetDlgItem(hwnd, IDC_BTN_AUDSYS) == NULL)
+	{
+		Mk(hwnd, "BUTTON", "系统声音(被控端→本机): 关", BS_PUSHBUTTON, 0, 0, 20, 20, IDC_BTN_AUDSYS);
+		Mk(hwnd, "msctls_trackbar32", "", TBS_HORZ | TBS_NOTICKS, 0, 0, 20, 20, IDC_SLD_AUDSYS);
+		Mk(hwnd, "BUTTON", "麦克风(被控端→本机): 关", BS_PUSHBUTTON, 0, 0, 20, 20, IDC_BTN_AUDMIC);
+		Mk(hwnd, "msctls_trackbar32", "", TBS_HORZ | TBS_NOTICKS, 0, 0, 20, 20, IDC_SLD_AUDMIC);
+		Mk(hwnd, "STATIC", "音量: 100%", SS_LEFT, 0, 0, 20, 20, IDC_AUD_STATUS);
+		SendMessageA(GetDlgItem(hwnd, IDC_SLD_AUDSYS), TBM_SETRANGE, TRUE, MAKELONG(0, 100));
+		SendMessageA(GetDlgItem(hwnd, IDC_SLD_AUDMIC), TBM_SETRANGE, TRUE, MAKELONG(0, 100));
+	}
+	{
+		int abw = w - (w / 3) - 8;
+		if (abw > 190) abw = 190;
+		if (abw < 110) abw = 110;
+		MoveWindow(GetDlgItem(hwnd, IDC_BTN_AUDSYS), x0, y0 + 60, abw, 24, TRUE);
+		MoveWindow(GetDlgItem(hwnd, IDC_SLD_AUDSYS), x0 + abw + 6, y0 + 60, w - abw - 6, 26, TRUE);
+		MoveWindow(GetDlgItem(hwnd, IDC_BTN_AUDMIC), x0, y0 + 88, abw, 24, TRUE);
+		MoveWindow(GetDlgItem(hwnd, IDC_SLD_AUDMIC), x0 + abw + 6, y0 + 88, w - abw - 6, 26, TRUE);
+		MoveWindow(GetDlgItem(hwnd, IDC_AUD_STATUS), x0, y0 + 116, w, 16, TRUE);
+		ExtAudioUpdateUI(hwnd);
+		ExtShowIds(hwnd, kIdsAud, _countof(kIdsAud), g_ext_page == EXT_PAGE_TOOL);
+	}
+	MoveWindow(GetDlgItem(hwnd, IDC_CLIP_LBL), x0, y0 + 136, w, 18, TRUE);
+	MoveWindow(GetDlgItem(hwnd, IDC_EDIT_CLIPTXT), x0, y0 + 156, w, 52, TRUE);
+	MoveWindow(GetDlgItem(hwnd, IDC_BTN_CLIPSET), x0, y0 + 214, 140, 26, TRUE);
+	MoveWindow(GetDlgItem(hwnd, IDC_CHK_CLIPSYNC), x0 + 148, y0 + 220, w - 148 > 120 ? w - 148 : 120, 20, TRUE);
+	MoveWindow(GetDlgItem(hwnd, IDC_CHK_CLIPFILE), x0 + 148, y0 + 244, w - 148 > 120 ? w - 148 : 120, 20, TRUE);
+	/* v10: 画面铺展 / 全屏 控制行 */
+	{
+		int vbw = (w - 8) / 3;
+		if (vbw < 58) vbw = 58;
+		MoveWindow(GetDlgItem(hwnd, IDC_BTN_FITFILL),    x0,             y0 + 246, vbw, 24, TRUE);
+		MoveWindow(GetDlgItem(hwnd, IDC_BTN_FITADAPT),   x0 + vbw + 4,   y0 + 246, vbw, 24, TRUE);
+		MoveWindow(GetDlgItem(hwnd, IDC_BTN_FULLSCREEN), x0 + (vbw+4)*2, y0 + 246, vbw, 24, TRUE);
+		MoveWindow(GetDlgItem(hwnd, IDC_BTN_ZOOMOUT),    x0,             y0 + 274, vbw, 24, TRUE);
+		MoveWindow(GetDlgItem(hwnd, IDC_BTN_ZOOM100),    x0 + vbw + 4,   y0 + 274, vbw, 24, TRUE);
+		MoveWindow(GetDlgItem(hwnd, IDC_BTN_ZOOMIN),     x0 + (vbw+4)*2, y0 + 274, vbw, 24, TRUE);
+		MoveWindow(GetDlgItem(hwnd, IDC_LBL_VIEWMODE),   x0,             y0 + 302, w, 18, TRUE);
+		int vh = h - 330 - 22;
+		if (vh < 60) vh = 60;
+		MoveWindow(GetDlgItem(hwnd, IDC_TOOL_OUT), x0, y0 + 328, w, vh, TRUE);
+	}
+	MoveWindow(GetDlgItem(hwnd, IDC_TOOL_TIP), x0, y0 + h - 20, w, 18, TRUE);
+
+	/* 文件页: 行行分开; 操作按钮按面板宽度自动换行, 文字绝不裁剪 */
+	{
+		int logH = 132;
+		if (logH > h / 3) logH = h / 3;
+		int r1 = y0;
+		int lblW = 44;
+		int refW = 64;
+		if (refW > w / 4) refW = w / 4;
+		MoveWindow(GetDlgItem(hwnd, IDC_LBL_PATH),  x0, r1 + 3, lblW, 18, TRUE);
+		MoveWindow(GetDlgItem(hwnd, IDC_EDIT_PATH), x0 + lblW, r1, w - lblW - refW - 4, 22, TRUE);
+		MoveWindow(GetDlgItem(hwnd, IDC_BTN_REFRESH), x0 + w - refW, r1, refW, 24, TRUE);
+
+		int ids[6] = { IDC_BTN_UP, IDC_BTN_DOWNLOAD, IDC_BTN_UPLOAD,
+		               IDC_BTN_MKDIR, IDC_BTN_RENAME, IDC_BTN_DELETE };
+		int gap = 4;
+		int per = 6;
+		int bw = (w - gap * 5) / 6;
+		if (bw < 96)
+		{
+			per = 3;
+			bw = (w - gap * 2) / 3;
+		}
+		if (bw < 40)
+			bw = 40;
+		int rows = (6 + per - 1) / per;
+		for (int i = 0; i < 6; ++i)
+		{
+			int bx = x0 + (i % per) * (bw + gap);
+			int by = y0 + 30 + (i / per) * 30;
+			if (bx + bw > x0 + w)
+				bx = x0 + w - bw;
+			MoveWindow(GetDlgItem(hwnd, ids[i]), bx, by, bw, 24, TRUE);
+		}
+		int r3 = y0 + 30 + rows * 30;
+		MoveWindow(GetDlgItem(hwnd, IDC_LBL_NAME),  x0, r3 + 3, lblW, 18, TRUE);
+		MoveWindow(GetDlgItem(hwnd, IDC_EDIT_NAME), x0 + lblW, r3, w - lblW, 22, TRUE);
+		int r4 = r3 + 28;
+		int listH = h - (r4 - y0) - logH - 6;
+		if (listH < 40)
+			listH = 40;
+		MoveWindow(GetDlgItem(hwnd, IDC_LIST_FILES), x0, r4, w, listH, TRUE);
+		MoveWindow(GetDlgItem(hwnd, IDC_EDIT_LOG),   x0, r4 + listH + 4, w, logH, TRUE);
+	}
+
+
+	/* 顶部快捷工具条: 独占第二行(视频区上方), 与连接行所有控件彻底分开 */
+	{
+		MoveWindow(GetDlgItem(hwnd, IDC_BTN_SNAP),    10,  46, 96, 24, TRUE);
+		MoveWindow(GetDlgItem(hwnd, IDC_BTN_LOCATE),  110, 46, 96, 24, TRUE);
+		MoveWindow(GetDlgItem(hwnd, IDC_BTN_CLIPGET), 210, 46, 96, 24, TRUE);
+		MoveWindow(GetDlgItem(hwnd, IDC_BTN_SYSINFO), 310, 46, 96, 24, TRUE);
+		MoveWindow(GetDlgItem(hwnd, IDC_BTN_CAM),     410, 46, 96, 24, TRUE);
+	}
+}
+
+
+/* ---------------- 通知 ---------------- */
+static bool ExtOnNotify(HWND hwnd, LPARAM lp)
+{
+	NMHDR* nh = (NMHDR*)lp;
+	if (nh != NULL && nh->idFrom == IDC_TAB && nh->code == TCN_SELCHANGE)
+	{
+		int sel = (int)SendMessageA(g_ext_tab, TCM_GETCURSEL, 0, 0);
+		ExtSetPage(hwnd, sel);
+		return true;
+	}
+	return false;
+}
+
+/* ---------------- 安卓被控端 APK 一键生成 ---------------- */
+/* APK 数据内嵌在 android_apk_data.h(由 temp\android\build.py + embed_apk.py 生成)。
+   若 exe 同目录放有 RCAndroidAgent.apk(更新的构建), 会优先用外部文件, 便于热替换。 */
+static bool ExtWriteAndroidApk(const char* path, char* errOut, size_t errSz)
+{
+	const char* src = NULL;
+	unsigned int len = 0;
+
+	/* exe 同目录若放有 RCAndroidAgent.apk, 优先用它(便于热替换) */
+	char side[MAX_PATH] = { 0 };
+	{
+		char self[MAX_PATH] = { 0 };
+		GetModuleFileNameA(NULL, self, MAX_PATH);
+		char* p = strrchr(self, '\\');
+		if (p != NULL)
+		{
+			*(p + 1) = 0;
+			strncpy_s(side, self, _TRUNCATE);
+			strncat_s(side, "RCAndroidAgent.apk", _TRUNCATE);
+		}
+	}
+
+	FILE* fp = NULL;
+	if (fopen_s(&fp, path, "wb") != 0 || fp == NULL)
+	{
+		_snprintf_s(errOut, errSz, _TRUNCATE, "无法创建输出文件(路径只读或被占用?)");
+		return false;
+	}
+	if (side[0] != 0)
+	{
+		FILE* fs = NULL;
+		if (fopen_s(&fs, side, "rb") == 0 && fs != NULL)
+		{
+			char buf[65536];
+			size_t n = 0;
+			while ((n = fread(buf, 1, sizeof(buf), fs)) > 0)
+			{
+				if (fwrite(buf, 1, n, fp) != n)
+				{
+					fclose(fs); fclose(fp);
+					_snprintf_s(errOut, errSz, _TRUNCATE, "写入失败(磁盘空间不足?)");
+					return false;
+				}
+				len += (unsigned int)n;
+			}
+			fclose(fs);
+			fclose(fp);
+			if (len > 0)
+				return true;
+			fp = NULL;
+			if (fopen_s(&fp, path, "wb") != 0 || fp == NULL)
+			{
+				_snprintf_s(errOut, errSz, _TRUNCATE, "无法创建输出文件");
+				return false;
+			}
+		}
+	}
+
+	src = (const char*)kAndroidApk;
+	unsigned int written = (unsigned int)fwrite(src, 1, kAndroidApkSize, fp);
+	fclose(fp);
+	if (written != kAndroidApkSize)
+	{
+		_snprintf_s(errOut, errSz, _TRUNCATE, "写入不完整: %u/%u 字节", written, kAndroidApkSize);
+		return false;
+	}
+	return true;
+}
+
+void ExtGenerateAndroidApk(HWND hwnd)
+{
+	char file[MAX_PATH] = { 0 };
+	strncpy_s(file, "RCAndroidAgent.apk", _TRUNCATE);
+
+	OPENFILENAMEA ofn;
+	memset(&ofn, 0, sizeof(ofn));
+	ofn.lStructSize = sizeof(ofn);
+	ofn.hwndOwner = (hwnd != NULL) ? hwnd : g_hwnd;
+	ofn.lpstrFile = file;
+	ofn.nMaxFile = MAX_PATH;
+	ofn.lpstrFilter = "安卓安装包 (*.apk)\0*.apk\0所有文件\0*.*\0";
+	ofn.lpstrTitle = "生成安卓被控端 APK — 选择保存位置";
+	ofn.lpstrDefExt = "apk";
+	ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+	if (!GetSaveFileNameA(&ofn))
+		return;
+
+	char err[256] = { 0 };
+	if (!ExtWriteAndroidApk(file, err, sizeof(err)))
+	{
+		ConPrint("  生成安卓被控端失败: %s", err);
+		MessageBoxA(ofn.hwndOwner, err, "生成失败", MB_OK | MB_ICONERROR);
+		return;
+	}
+
+	char msg[1024];
+	_snprintf_s(msg, _TRUNCATE,
+		"已生成安卓被控端 APK:\n%s\n\n"
+		"手机端使用步骤:\n"
+		"  1) 把 APK 装到安卓手机/平板(允许“未知来源安装”)\n"
+		"  2) 手机与本机连同一网络; 打开 App, 服务器地址填 %s:%d\n"
+		"  3) 点“授权屏幕采集并启动服务”, 在系统弹窗中允许录屏\n"
+		"  4) 要远程触摸/按键: 打开系统设置里本 App 的无障碍服务\n"
+		"  5) 回到本控制端点“连接”, 即可看到手机画面并操作\n",
+		file, g_ip, g_port);
+	ConPrint("  已生成安卓被控端 APK: %s", file);
+	MessageBoxA(ofn.hwndOwner, msg, "生成成功", MB_OK | MB_ICONINFORMATION);
+}
+
+/* ---------------- 按钮/命令 ---------------- */
+/* 收起/展开右侧面板: 收起后画面独占窗口, 面板不再挡操作 */
+static void ExtApplyPanelCollapse(HWND hwnd)
+{
+	const bool collapsed = (InterlockedCompareExchange(&g_panel_collapsed, 0, 0) != 0);
+	HWND bp = GetDlgItem(hwnd, IDC_BTN_PANEL);
+	if (bp != NULL)
+		SetWindowTextA(bp, collapsed ? "展开面板" : "收起面板");
+	if (collapsed)
+	{
+		ExtShowIds(hwnd, kIdsFiles, _countof(kIdsFiles), false);
+		ExtShowIds(hwnd, kIdsCmd, _countof(kIdsCmd), false);
+		ExtShowIds(hwnd, kIdsRec, _countof(kIdsRec), false);
+		ExtShowIds(hwnd, kIdsTool, _countof(kIdsTool), false);
+		ExtShowIds(hwnd, kIdsAud, _countof(kIdsAud), false);
+		for (int i = 0; i < 4; ++i)
+			if (g_ext_pagebtn[i] != NULL)
+				ShowWindow(g_ext_pagebtn[i], SW_HIDE);
+	}
+	else
+	{
+		/* 展开: 页签按钮也要恢复, 否则看不到其它页(表现为"展开后少了很多设置") */
+		for (int i = 0; i < 4; ++i)
+			if (g_ext_pagebtn[i] != NULL)
+				ShowWindow(g_ext_pagebtn[i], SW_SHOW);
+		ExtSetPage(hwnd, g_ext_page);
+	}
+	Layout(hwnd);
+	ExtLayout(hwnd);
+}
+
+static bool ExtOnCommand(HWND hwnd, int id, int code)
+{
+	switch (id)
+
+	{
+
+	case IDC_BTN_AUDSYS:  ExtAudioToggle(&g_sndSys, hwnd); return true;
+
+	case IDC_BTN_AUDMIC:  ExtAudioToggle(&g_sndMic, hwnd); return true;
+
+	case IDC_BTN_SNAP:    ExtRunCommand("shot");     return true;
+
+	case IDC_BTN_LOCATE:  ExtRunCommand("locate");   return true;
+
+	case IDC_BTN_CLIPGET: ExtRunCommand("clip get"); return true;
+
+	case IDC_BTN_SYSINFO: ExtRunCommand("sysinfo");  return true;
+
+	case IDC_BTN_CAM:     ExtCamToggle(hwnd);        return true;
+
+	case IDC_BTN_GENAPK:  ExtGenerateAndroidApk(hwnd); return true;
+
+	default: break;
+
+	}
+
+
+
+	if (code != BN_CLICKED && code != 0)
+		return false;
+	switch (id)
+	{
+	case IDC_BTN_RUN:
+	{
+		HWND ed = GetDlgItem(hwnd, IDC_CMD_IN);
+		char buf[2048] = { 0 };
+		if (ed != NULL)
+			GetWindowTextA(ed, buf, sizeof(buf) - 1);
+		SetWindowTextA(ed, "");
+		std::string line = ExtTrim(std::string(buf));
+		if (!line.empty())
+			ExtRunCommand(line);
+		SetFocus(ed);
+		return true;
+	}
+	case IDC_BTN_HELP:
+		ExtRunCommand("help");
+		return true;
+	case IDC_BTN_CLEAR:
+		ConClear();
+		return true;
+
+	case IDC_BTN_SNAPSAVE:
+		ExtSaveShot("");
+		return true;
+	case IDC_BTN_TOOLLOCATE:
+		ExtRunCommand("locate");
+		return true;
+	case IDC_BTN_TOOLSYSINFO:
+		ExtRunCommand("sysinfo");
+		return true;
+	case IDC_BTN_TOOLCLIPGET:
+		ExtRunCommand("clip get");
+		return true;
+	case IDC_BTN_CLIPSET:
+	{
+		HWND ed = GetDlgItem(hwnd, IDC_EDIT_CLIPTXT);
+		if (ed == NULL)
+			return true;
+		int len = GetWindowTextLengthA(ed);
+		if (len < 0) len = 0;
+		std::vector<char> v((size_t)len + 1, 0);
+		GetWindowTextA(ed, &v[0], len + 1);
+		if (!SendClipboard(1, std::string(&v[0])))
+			ConPrint("  写入剪贴板失败: 未连接被控端");
+		else
+			ConPrint("  已写入被控端剪贴板: %d 字符", len);
+		return true;
+	}
+	case IDC_BTN_FITFILL:      /* v10: 画面铺满窗口(拉伸) */
+		ExtSetFitMode(hwnd, 1, 0);
+		return true;
+	case IDC_BTN_FITADAPT:     /* v10: 画面适应窗口(等比) */
+		ExtSetFitMode(hwnd, 0, 0);
+		return true;
+	case IDC_BTN_ZOOMIN:       /* v10: 画面放大 +10% */
+		ExtSetFitMode(hwnd, -1, +10);
+		return true;
+	case IDC_BTN_ZOOMOUT:      /* v10: 画面缩小 -10% */
+		ExtSetFitMode(hwnd, -1, -10);
+		return true;
+	case IDC_BTN_ZOOM100:      /* v10: 原始尺寸 1:1 */
+		ExtSetFitMode(hwnd, 2, 0);
+		return true;
+	case IDC_BTN_FULLSCREEN:   /* v10: 全屏切换 */
+		ExtSetFullScreen(hwnd, InterlockedCompareExchange(&g_fullscreen, 0, 0) == 0);
+		return true;
+	case IDC_BTN_PANEL:        /* v14: 收起/展开右侧面板 */
+		InterlockedExchange(&g_panel_collapsed,
+			InterlockedCompareExchange(&g_panel_collapsed, 0, 0) ? 0 : 1);
+		ExtApplyPanelCollapse(hwnd);
+		return true;
+	case IDC_CHK_CLIPSYNC:   /* v9: 剪贴板自动同步开关 */
+	{
+		const BOOL on = (SendMessageA(GetDlgItem(hwnd, IDC_CHK_CLIPSYNC), BM_GETCHECK, 0, 0) == BST_CHECKED);
+		InterlockedExchange(&g_cclip_auto, on ? 1 : 0);
+		if (on)
+			g_cclip_last_seq = GetClipboardSequenceNumber();
+		ConPrint("  剪贴板同步(文字/图片): %s", on ? "开" : "关");
+		if (g_connected)
+		{
+			ClipMsg hm;
+			memset(&hm, 0, sizeof(hm));
+			hm.msg = RC_CM_HELLO;
+			hm.fmt = RC_CF_TEXT | RC_CF_UNICODE | RC_CF_PNG | RC_CF_FILES | RC_CF_DIB;
+			hm.flags = on ? 1 : 0;
+			SendCmdPacket(CMD_CLIP_CHANNEL, (char*)&hm, sizeof(hm));
+			if (on)
+				CClipOfferSelf();
+		}
+		return true;
+	}
+	case IDC_CHK_CLIPFILE:   /* v14: 文件同步单独开关 */
+	{
+		const BOOL on = (SendMessageA(GetDlgItem(hwnd, IDC_CHK_CLIPFILE), BM_GETCHECK, 0, 0) == BST_CHECKED);
+		InterlockedExchange(&g_cclip_sync_file, on ? 1 : 0);
+		if (on)
+			g_cclip_last_seq = GetClipboardSequenceNumber();
+		ConPrint("  剪贴板同步(文件): %s%s", on ? "开" : "关",
+			on ? " —— 复制文件会在两端互通(会占用剪贴板)" : "");
+		if (on && g_connected)
+			CClipOfferSelf();
+		return true;
+	}
+	case IDC_BTN_CLIPCLR:
+		SendClipboard(2, "");
+		ConPrint("  已请求清空被控端剪贴板");
+		return true;
+
+	case IDC_BTN_RECSTART:
+	{
+		char sb[32] = { 0 };
+		GetWindowTextA(GetDlgItem(hwnd, IDC_EDIT_RECSEC), sb, sizeof(sb) - 1);
+		int sec = atoi(sb);
+		int flags = 0;
+		if (SendMessageA(GetDlgItem(hwnd, IDC_CHK_MOUSE), BM_GETCHECK, 0, 0) == BST_CHECKED)
+			flags |= RC_REC_MOUSE;
+		if (SendMessageA(GetDlgItem(hwnd, IDC_CHK_KEY), BM_GETCHECK, 0, 0) == BST_CHECKED)
+			flags |= RC_REC_KEY;
+		if (flags == 0)
+		{
+			ConPrint("  请至少勾选“鼠标”或“键盘”");
+			return true;
+		}
+		ExtStartRecord(sec, flags);
+		return true;
+	}
+	case IDC_BTN_RECSTOP:
+		ExtStopRecord();
+		return true;
+	case IDC_BTN_RECPLAY:
+		ExtReplayStart();
+		return true;
+	case IDC_BTN_RECSAVE:
+	{
+		if (g_rec_text.empty())
+		{
+			ConPrint("  没有可保存的录制数据");
+			return true;
+		}
+		char dir[MAX_PATH] = { 0 };
+		GetModuleFileNameA(NULL, dir, MAX_PATH - 1);
+		std::string path(dir);
+		size_t k = path.find_last_of("\\/");
+		if (k != std::string::npos)
+			path = path.substr(0, k + 1);
+		SYSTEMTIME st;
+		GetLocalTime(&st);
+		char nm[128];
+		_snprintf_s(nm, _TRUNCATE, "rc_rec_%04d%02d%02d_%02d%02d%02d.txt",
+			st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+		path += nm;
+		if (ExtWriteFile(path, g_rec_text))
+			ConPrint("  录制已保存: %s", path.c_str());
+		else
+			ConPrint("  保存失败: %s", path.c_str());
+		return true;
+	}
+	case IDC_BTN_RECCLEAR:
+		g_rec_text.clear();
+		SetWindowTextA(GetDlgItem(hwnd, IDC_EDIT_RECOUT), "");
+		SetWindowTextA(GetDlgItem(hwnd, IDC_REC_STATUS), "状态: 空闲");
+		ConPrint("  录制数据已清空");
+		return true;
+	}
+	return false;
+}
+
+
+/* ---------------- 统一回包处理(返回 true 表示已处理) ---------------- */
+/* ============================================================
+ *  v9: 剪贴板同步虚拟通道(控制端, 与被控端对称)
+ *  延迟渲染: 本端剪贴板变化 → OFFER(仅描述) → 对端 REQUEST → DATA 分块
+ * ============================================================ */
+/* 注意: 状态变量/开关定义见文件前部(kIdsFiles 之前), 以便 UI 命令回调可访问 */
+
+
+
+
+
+
+
+
+
+/* ---- 通道发送 / 主动上报 ---- */
+
+
+/* ---- 写本机剪贴板(对端 -> 本机) ---- */
+
+
+
+
+/* ---- 接收(对端 -> 本机)状态 ---- */
+bool g_cclip_in_active = false;
+int  g_cclip_in_idx = 0;
+int  g_cclip_in_count = 0;
+FILE* g_cclip_in_fp = NULL;
+unsigned long long g_cclip_in_got = 0;
+std::string g_cclip_in_dir;
+std::vector<std::string> g_cclip_in_paths;
+std::vector<ClipFileDesc> g_cclip_in_desc;
+static std::string g_cclip_send_text;
+static std::string g_cclip_send_png;
+
+
+
+
+/* ---- 按需发送本端内容(响应对端 REQUEST) ---- */
+
+
+
+
+
+/* ---------------- 连接成功后的欢迎信息 ---------------- */
+static bool g_ext_greeted = false;
+static void ExtOnConnected(void)
+{
+	if (!g_connected)
+	{
+		g_ext_greeted = false;
+		return;
+	}
+	if (g_ext_greeted)
+		return;
+	g_ext_greeted = true;
+	/* v9: 剪贴板虚拟通道握手(告诉被控端本端能力与自动同步开关), 并上报本端当前剪贴板 */
+	InterlockedExchange(&g_cclip_ready, 0);
+	g_cclip_last_seq = GetClipboardSequenceNumber();
+	{
+		ClipMsg hm;
+		memset(&hm, 0, sizeof(hm));
+		hm.msg = RC_CM_HELLO;
+		hm.fmt = RC_CF_TEXT | RC_CF_UNICODE | RC_CF_PNG | RC_CF_FILES | RC_CF_DIB;
+		hm.flags = InterlockedCompareExchange(&g_cclip_auto, 0, 0) ? 1 : 0;
+		SendCmdPacket(CMD_CLIP_CHANNEL, (char*)&hm, sizeof(hm));
+		LogLine("clip: 剪贴板通道 HELLO 已发送(自动同步=%s)", hm.flags ? "开" : "关");
+	}
+	DevTouch(g_ip, g_port);          /* 记录到设备列表(历史设备 + 最后连接时间) */
+	ExtConsoleRefresh(g_hwnd);
+	ConPrint("================ 已连接到被控端 ================");
+	ConPrint("  已记录设备 %s:%d  (输入 dev 查看设备列表/在线状态)", g_ip, g_port);
+	ConPrint("右侧“命令行”页可直接输入命令，回车或点“执行”运行；");
+	ConPrint("输入 help 查看全部命令（截图/定位/剪贴板/系统信息/录制/文件传输）。");
+}
+
+
+/* 全屏期间: 除画面窗口外, 任何又变可见的兄弟控件都重新隐藏。
+   面板控件与画面窗口同父, 一旦 Z 序压在上面就会把点击抢走 —— 表现为"点到旁边的设置/按钮"。 */
+static void ExtFsSweepPanel(HWND hwnd)
+{
+	for (HWND c = GetWindow(hwnd, GW_CHILD); c != NULL; c = GetWindow(c, GW_HWNDNEXT))
+		if (c != g_view && IsWindowVisible(c))
+			ShowWindow(c, SW_HIDE);
+}
+
+static void Layout(HWND hwnd)
+{
+	RECT rc;
+	GetClientRect(hwnd, &rc);
+	int cx = rc.right, cy = rc.bottom;
+	const bool collapsed = (InterlockedCompareExchange(&g_panel_collapsed, 0, 0) != 0);
+	int px = collapsed ? cx : cx - 340;          /* 右侧面板起点(收起时等于右边界) */
+
+	/* v10: 全屏模式 —— 画面窗口铺满整个客户区, 其余控件已隐藏 */
+	if (InterlockedCompareExchange(&g_fullscreen, 0, 0) != 0)
+	{
+		MoveWindow(g_view, 0, 0, cx, cy, TRUE);
+		SetWindowPos(g_view, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+		ExtFsSweepPanel(hwnd);
+		return;
+	}
+	int pw = cx - px - 10;      /* 面板可用宽度 */
+	const int SBH = 22;         /* 底部状态栏高度 */
+	const int cyu = cy - SBH;   /* 状态栏以上可用高度 */
+
+	/* 状态栏：整宽，永远可见 */
+	MoveWindow(GetDlgItem(hwnd, IDC_STATIC_STATUS), 8, cy - SBH + 2, cx - 16, 18, TRUE);
+
+	MoveWindow(g_view, 8, 76, px - 18, cyu - 84, TRUE);
+
+	/* 面板开关: 展开时贴面板左上角, 收起时贴窗口右上角, 始终点得到 */
+	HWND bp = GetDlgItem(hwnd, IDC_BTN_PANEL);
+	if (bp != NULL)
+		MoveWindow(bp, collapsed ? (cx - 100) : (px + 4), 8, 92, 24, TRUE);
+
+	/* 说明: 文件页各控件由 ExtLayout() 统一在 Tab 客户区内排版, 此处不再定位,
+	         以免与 Tab 页签/其他控件重叠 */
+}
+
+/* 状态栏/标题栏：连接状态 + 延迟 + 帧率 + 码率 + 远端分辨率 */
+static void UpdateStatusBar(HWND hwnd)
+{
+	char text[360];
+	int iw = 0, ih = 0;
+	EnterCriticalSection(&g_state_lock);
+	if (!g_image.IsNull())
+	{
+		iw = g_image.GetWidth();
+		ih = g_image.GetHeight();
+	}
+	LeaveCriticalSection(&g_state_lock);
+
+	if (g_connected)
+	{
+		if (iw > 0 && ih > 0)
+			_snprintf_s(text, _TRUNCATE,
+				"● 已连接  %s:%d    延迟 %d ms    %d.%d fps    %d KB/s    画面 %dx%d    %s",
+				g_ip, g_port, g_last_rtt,
+				g_stat_fps_x10 / 10, g_stat_fps_x10 % 10, g_stat_kbps,
+				iw, ih, g_encoder == RC_ENC_JPEG ? "JPEG" : "PNG");
+		else
+			_snprintf_s(text, _TRUNCATE, "● 已连接  %s:%d    等待第一帧画面 ...", g_ip, g_port);
+	}
+	else
+	{
+		_snprintf_s(text, _TRUNCATE, "○ 未连接 —— 填写被控端 IP/端口后点“连接”");
+	}
+	SetWindowTextA(GetDlgItem(hwnd, IDC_STATIC_STATUS), text);
+	SetWindowTextA(hwnd, g_connected ? "RemoteControl 控制端 v3.0 —— 已连接"
+		: "RemoteControl 控制端 v3.0 —— 未连接");
+	InvalidateRect(GetDlgItem(hwnd, IDC_STATIC_STATUS), NULL, TRUE);
+}
+
+LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+	switch (msg)
+	{
+	case WM_CREATE:
+	{
+		g_hwnd = hwnd;
+		HINSTANCE hInst = GetModuleHandleA(NULL);
+
+		Mk(hwnd, "STATIC", "IP:", 0, 10, 12, 22, 18, -1);
+		Mk(hwnd, "EDIT", g_ip, WS_BORDER | ES_AUTOHSCROLL, 34, 8, 130, 22, IDC_EDIT_IP);
+		Mk(hwnd, "STATIC", "端口:", 0, 172, 12, 40, 18, -1);
+		Mk(hwnd, "EDIT", "9999", WS_BORDER | ES_NUMBER, 214, 8, 60, 22, IDC_EDIT_PORT);
+		Mk(hwnd, "BUTTON", "连接", BS_PUSHBUTTON, 282, 8, 66, 24, IDC_BTN_CONNECT);
+		Mk(hwnd, "BUTTON", "断开", BS_PUSHBUTTON, 354, 8, 66, 24, IDC_BTN_DISCONNECT);
+		Mk(hwnd, "STATIC", "帧率:", 0, 428, 12, 38, 18, -1);
+		HWND cf = Mk(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL, 468, 8, 62, 200, IDC_COMBO_FPS);
+		Mk(hwnd, "STATIC", "编码:", 0, 538, 12, 38, 18, -1);
+		HWND ce = Mk(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL, 578, 8, 76, 200, IDC_COMBO_ENC);
+		Mk(hwnd, "STATIC", "画质:", 0, 662, 12, 38, 18, -1);
+		HWND cq = Mk(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL, 702, 8, 70, 200, IDC_COMBO_Q);
+		/* 状态栏：整宽一条放在窗口最底部，任何窗口尺寸都看得见（Layout 会重排） */
+		Mk(hwnd, "STATIC", "未连接 —— 填写被控端 IP/端口后点“连接”", 0, 8, 0, 400, 18, IDC_STATIC_STATUS);
+
+		const char* fpsItems[] = { "2", "5", "10", "15", "20", "30" };
+		for (int i = 0; i < 6; ++i)
+			SendMessageA(cf, CB_ADDSTRING, 0, (LPARAM)fpsItems[i]);
+		SendMessageA(cf, CB_SETCURSEL, 2, 0);
+		SendMessageA(ce, CB_ADDSTRING, 0, (LPARAM)"PNG");
+		SendMessageA(ce, CB_ADDSTRING, 0, (LPARAM)"JPEG");
+		SendMessageA(ce, CB_SETCURSEL, 1, 0);      /* 默认 JPEG：明显更省带宽、更流畅 */
+		g_encoder = RC_ENC_JPEG;
+		const char* qItems[] = { "30", "50", "70", "90" };
+		for (int i = 0; i < 4; ++i)
+			SendMessageA(cq, CB_ADDSTRING, 0, (LPARAM)qItems[i]);
+		SendMessageA(cq, CB_SETCURSEL, 2, 0);      /* 默认 70 */
+		g_quality = 70;
+
+		/* 面板 */
+		Mk(hwnd, "STATIC", "路径:", 0, 0, 46, 44, 18, IDC_LBL_PATH);
+		Mk(hwnd, "EDIT", g_cur_path, WS_BORDER | ES_AUTOHSCROLL, 0, 44, 100, 22, IDC_EDIT_PATH);
+		Mk(hwnd, "BUTTON", "刷新", BS_PUSHBUTTON, 0, 72, 70, 24, IDC_BTN_REFRESH);
+		Mk(hwnd, "BUTTON", "上一级", BS_PUSHBUTTON, 0, 72, 70, 24, IDC_BTN_UP);
+		Mk(hwnd, "BUTTON", "下载", BS_PUSHBUTTON, 0, 72, 70, 24, IDC_BTN_DOWNLOAD);
+		Mk(hwnd, "BUTTON", "上传", BS_PUSHBUTTON, 0, 72, 70, 24, IDC_BTN_UPLOAD);
+		Mk(hwnd, "BUTTON", "新建目录", BS_PUSHBUTTON, 0, 102, 70, 24, IDC_BTN_MKDIR);
+		Mk(hwnd, "BUTTON", "重命名", BS_PUSHBUTTON, 0, 102, 70, 24, IDC_BTN_RENAME);
+		Mk(hwnd, "BUTTON", "删除", BS_PUSHBUTTON, 0, 102, 70, 24, IDC_BTN_DELETE);
+		Mk(hwnd, "STATIC", "名称:", 0, 0, 138, 44, 18, IDC_LBL_NAME);
+		Mk(hwnd, "EDIT", "", WS_BORDER | ES_AUTOHSCROLL, 0, 134, 100, 22, IDC_EDIT_NAME);
+		Mk(hwnd, "LISTBOX", "", WS_BORDER | WS_VSCROLL | LBS_NOTIFY | WS_TABSTOP, 0, 162, 100, 100, IDC_LIST_FILES);
+		Mk(hwnd, "EDIT", "", WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
+			0, 300, 100, 100, IDC_EDIT_LOG);
+
+		g_view = CreateWindowExA(0, VIEW_CLASS, "", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+			8, 44, 100, 100, hwnd, NULL, hInst, NULL);
+	DragAcceptFiles(g_view, TRUE);
+	DragAcceptFiles(hwnd, TRUE);   /* 整个窗口也接受拖放(含工具条/边框) */
+	/* 控制端若以管理员运行: UIPI 会拦掉资源管理器(中完整性)发来的拖放消息, 必须显式放行 */
+	ExtAllowDropMessages(g_view);
+	ExtAllowDropMessages(hwnd);
+	ImmAssociateContext(hwnd, NULL);
+	ImmAssociateContext(g_view, NULL);   /* 画面窗口禁用输入法, 避免本地输入法抢占远程输入 */   /* 画面窗口接受文件拖放(拖进来即上传) */
+		SetFocus(g_view);
+
+		g_frame_evt = CreateEventA(NULL, FALSE, FALSE, NULL);   /* 乒乓式请求用的“已回帧”事件 */
+		g_stat_base = GetTickCount64();
+		SetTimer(hwnd, 1, 500, NULL);                          /* 状态栏每 0.5s 刷新 */
+		SetTimer(hwnd, 2, 300, NULL);                          /* v9: 剪贴板同步轮询 */
+
+		Layout(hwnd);
+		ExtCreateControls(hwnd);
+		UpdateStatusBar(hwnd);
+		LogLine("控制端就绪：填写被控端 IP/端口后点“连接”");
+	}
+	return 0;
+
+	case WM_SIZE:
+		Layout(hwnd);
+		ExtLayout(hwnd);
+		return 0;
+
+	case WM_GETMINMAXINFO:
+	{
+		MINMAXINFO* mmi = (MINMAXINFO*)lParam;
+		mmi->ptMinTrackSize.x = 900;
+		mmi->ptMinTrackSize.y = 620;
+	}
+	return 0;
+
+	case WM_APP_LOG:
+	{
+		HWND ed = GetDlgItem(hwnd, IDC_EDIT_LOG);
+		if (ed != NULL)
+		{
+			std::string all;
+			EnterCriticalSection(&g_state_lock);
+			size_t start = g_logs.size() > 120 ? g_logs.size() - 120 : 0;
+			for (size_t i = start; i < g_logs.size(); ++i)
+			{
+				all += g_logs[i];
+				all += "\r\n";
+			}
+			LeaveCriticalSection(&g_state_lock);
+			SetWindowTextA(ed, all.c_str());
+			SendMessageA(ed, EM_SETSEL, (WPARAM)-1, -1);
+			SendMessageA(ed, EM_SCROLLCARET, 0, 0);
+		}
+	}
+	return 0;
+
+	case WM_APP_FILLLIST:
+		FillFileList();
+		return 0;
+
+	case WM_APP_STATUS:
+		UpdateStatusBar(hwnd);
+		ExtOnConnected();
+		return 0;
+
+	case WM_NOTIFY:
+		if (ExtOnNotify(hwnd, lParam))
+			return 0;
+		break;
+
+	case WM_APP_SETPAGE:
+
+		ExtSetPage(hwnd, (int)wParam);
+
+		return 0;
+
+
+
+	case WM_APP_CONSOLE:
+		ExtConsoleRefresh(hwnd);
+		return 0;
+
+	case WM_SETFOCUS:
+		/* 主窗口拿到焦点(切回本程序/点击空白处)时把键盘直接交给远程画面: 连上就能直接打字 */
+		if (g_view != NULL)
+			SetFocus(g_view);
+		return 0;
+
+	case WM_TIMER:
+	{
+		if (wParam == 2)                       /* v9: 剪贴板同步轮询(300ms) */
+		{
+			if (g_connected && InterlockedCompareExchange(&g_cclip_auto, 0, 0) != 0 &&
+				InterlockedCompareExchange(&g_cclip_ready, 0, 0) != 0 &&
+				InterlockedCompareExchange(&g_cclip_hold, 0, 0) == 0)
+			{
+				const DWORD sq = GetClipboardSequenceNumber();
+				/* 只处理有内容的格式; 不是支持的格式就不记账, 免得把这次变化当"已处理"丢掉 */
+				if (sq != 0 && sq != g_cclip_last_seq &&
+					(IsClipboardFormatAvailable(CF_UNICODETEXT) || IsClipboardFormatAvailable(CF_HDROP) ||
+					 IsClipboardFormatAvailable(CF_DIB) || IsClipboardFormatAvailable(CF_TEXT)))
+				{
+					g_cclip_last_seq = sq;
+					g_cclip_local_tick = GetTickCount();
+					CClipOfferSelf();
+				}
+			}
+			return 0;
+		}
+		const ULONGLONG now = GetTickCount64();
+		const ULONGLONG base = g_stat_base;
+		if (base != 0 && now > base)
+		{
+			const ULONGLONG dt = now - base;
+			if (dt >= 400)
+			{
+				const LONG frames = InterlockedExchange(&g_stat_frames, 0);
+				const LONG bytes = InterlockedExchange(&g_stat_bytes, 0);
+				g_stat_fps_x10 = (int)((ULONGLONG)frames * 10000 / dt);
+				g_stat_kbps = (int)((ULONGLONG)bytes * 1000 / dt / 1024);
+				g_stat_base = now;
+			}
+		}
+		else
+		{
+			g_stat_base = now;
+		}
+		/* 版本握手超时: 连接上了、也发了 CMD_HELLO，但 2 秒内没有任何版本回包
+		   → 对端是旧版被控端(不认识 v3 新命令)，此时必须明确告警，而不是让用户面对"没有响应"。 */
+		if (g_connected && g_hello_tick != 0 && !g_server_hello && !g_hello_warned &&
+			GetTickCount64() - g_hello_tick > 2000)
+		{
+			InterlockedExchange(&g_hello_warned, 1);
+			LogLine("被控端未响应版本查询(CMD_HELLO) —— 疑似旧版被控端");
+			ConPrint("");
+			ConPrint("⚠ 被控端版本过旧：它不响应版本查询(v3 新命令)。");
+			ConPrint("  症状: ping 有回包，但 系统信息/定位/截图/录制/剪贴板 都没有任何回应。");
+			ConPrint("  解决: 把最新的 RemoteControl.exe 复制到被控端机器覆盖并重启该程序。");
+			ExtConsoleRefresh(hwnd);
+		}
+		{
+			static bool s_kbHinted = false;
+			if (!s_kbHinted)
+			{
+				s_kbHinted = true;
+				LogLine("键盘已接管: 鼠标移到远程画面上即可直接打字; 中文请用 type <文本>");
+			}
+		}
+		UpdateStatusBar(hwnd);
+	}
+	return 0;
+
+	case WM_CTLCOLORSTATIC:
+		if ((HWND)lParam == GetDlgItem(hwnd, IDC_STATIC_STATUS))
+		{
+			HDC dc = (HDC)wParam;
+			SetBkMode(dc, TRANSPARENT);
+			SetTextColor(dc, g_connected ? RGB(0, 140, 0) : RGB(200, 0, 0));
+			return (LRESULT)GetSysColorBrush(COLOR_BTNFACE);
+		}
+		break;
+
+	case WM_COMMAND:
+	{
+		int id = LOWORD(wParam);
+		int code = HIWORD(wParam);
+		if (ExtOnCommand(hwnd, id, code))
+			return 0;
+
+		switch (id)
+		{
+		case IDC_PAGEBTN0: ExtSetPage(hwnd, 0); break;
+		case IDC_PAGEBTN1: ExtSetPage(hwnd, 1); break;
+		case IDC_PAGEBTN2: ExtSetPage(hwnd, 2); break;
+		case IDC_PAGEBTN3: ExtSetPage(hwnd, 3); break;
+
+		case IDC_BTN_CONNECT:
+			DoConnect();
+			break;
+
+		case IDC_BTN_DISCONNECT:
+			g_manual_disconnect = 1;
+			if (g_sock != INVALID_SOCKET)
+			{
+				SendCmdPacket(CMD_DISCONNECT, NULL, 0);
+				closesocket(g_sock);
+				g_sock = INVALID_SOCKET;
+			}
+			SetConnected(false);
+			LogLine("已断开连接");
+			break;
+
+		case IDC_BTN_REFRESH:
+		{
+			std::string p;
+			GetPathEdit(p);
+			strncpy_s(g_cur_path, p.c_str(), _TRUNCATE);
+			SendText(CMD_FILE_LIST, g_cur_path);
+			break;
+		}
+
+		case IDC_BTN_UP:
+		{
+			std::string p = g_cur_path;
+			if (p.size() > 3)
+			{
+				if (p.back() == '\\' || p.back() == '/')
+					p.pop_back();
+				size_t pos = p.find_last_of("\\/");
+				if (pos != std::string::npos)
+				{
+					std::string up = p.substr(0, pos);
+					if (up.size() == 2 && up[1] == ':')
+						up += "\\";
+					strncpy_s(g_cur_path, up.c_str(), _TRUNCATE);
+					SetWindowTextA(GetDlgItem(hwnd, IDC_EDIT_PATH), g_cur_path);
+					SendText(CMD_FILE_LIST, g_cur_path);
+				}
+			}
+			break;
+		}
+
+		case IDC_BTN_DOWNLOAD:
+		{
+			FileEntry e;
+			if (!GetSelectedEntry(e))
+			{
+				LogLine("请先在列表中选中一个文件");
+				break;
+			}
+			if (e.kind == 'D')
+			{
+				LogLine("目录不支持下载，双击可进入");
+				break;
+			}
+			DoDownload(e, JoinPath(g_cur_path, e.name));
+			break;
+		}
+
+		case IDC_BTN_UPLOAD:
+			if (!g_connected)
+				LogLine("未连接，无法上传");
+			else
+				StartUpload();
+			break;
+
+		case IDC_BTN_MKDIR:
+		{
+			std::string name;
+			GetNameEdit(name);
+			if (name.empty())
+			{
+				LogLine("请在“名称”框输入新目录名");
+				break;
+			}
+			SendFileOp(RC_OP_MKDIR, JoinPath(g_cur_path, name), "");
+			SendText(CMD_FILE_LIST, g_cur_path);
+			break;
+		}
+
+		case IDC_BTN_RENAME:
+		{
+			FileEntry e;
+			std::string name;
+			if (!GetSelectedEntry(e))
+			{
+				LogLine("请先在列表中选中要重命名的项");
+				break;
+			}
+			GetNameEdit(name);
+			if (name.empty())
+			{
+				LogLine("请在“名称”框输入新名称");
+				break;
+			}
+			SendFileOp(RC_OP_RENAME, JoinPath(g_cur_path, e.name), JoinPath(g_cur_path, name));
+			SendText(CMD_FILE_LIST, g_cur_path);
+			break;
+		}
+
+		case IDC_BTN_DELETE:
+		{
+			FileEntry e;
+			if (!GetSelectedEntry(e))
+			{
+				LogLine("请先在列表中选中要删除的项");
+				break;
+			}
+			std::string full = JoinPath(g_cur_path, e.name);
+			char confirm[600];
+			_snprintf_s(confirm, _TRUNCATE, "确认删除被控端上的：\n%s\n\n该操作不可撤销！", full.c_str());
+			if (MessageBoxA(hwnd, confirm, "删除确认", MB_YESNO | MB_ICONWARNING) == IDYES)
+			{
+				SendFileOp(RC_OP_DELETE, full, "");
+				SendText(CMD_FILE_LIST, g_cur_path);
+			}
+			break;
+		}
+
+		case IDC_LIST_FILES:
+			if (code == LBN_DBLCLK)
+			{
+				FileEntry e;
+				if (GetSelectedEntry(e))
+				{
+					if (e.kind == 'D')
+					{
+						std::string p = JoinPath(g_cur_path, e.name);
+						strncpy_s(g_cur_path, p.c_str(), _TRUNCATE);
+						SetWindowTextA(GetDlgItem(hwnd, IDC_EDIT_PATH), g_cur_path);
+						SendText(CMD_FILE_LIST, g_cur_path);
+					}
+					else
+					{
+						DoDownload(e, JoinPath(g_cur_path, e.name));
+					}
+				}
+			}
+			break;
+
+		case IDC_COMBO_FPS:
+			if (code == CBN_SELCHANGE)
+			{
+				char buf[16] = { 0 };
+				GetWindowTextA(GetDlgItem(hwnd, IDC_COMBO_FPS), buf, sizeof(buf) - 1);
+				int f = atoi(buf);
+				if (f > 0)
+				{
+					g_fps = f;
+					ApplyScreenCtrl(false);   /* 只调速率，无需重建基准帧 */
+					LogLine("帧率设置为 %d fps", g_fps);
+				}
+			}
+			break;
+
+		case IDC_COMBO_ENC:
+			if (code == CBN_SELCHANGE)
+			{
+				char buf[16] = { 0 };
+				GetWindowTextA(GetDlgItem(hwnd, IDC_COMBO_ENC), buf, sizeof(buf) - 1);
+				g_encoder = (_stricmp(buf, "JPEG") == 0) ? RC_ENC_JPEG : RC_ENC_PNG;
+				ApplyScreenCtrl(true);    /* 编码变了：重建基准帧 */
+				LogLine("编码方式: %s", g_encoder == RC_ENC_JPEG ? "JPEG" : "PNG");
+			}
+			break;
+		}
+	}
+	return 0;
+
+	case WM_HSCROLL:
+	{
+		HWND h = (HWND)lParam;
+		if (h != NULL && h == GetDlgItem(hwnd, IDC_SLD_AUDSYS))
+		{
+			SndSetVolume(&g_sndSys, (int)SendMessageA(h, TBM_GETPOS, 0, 0));
+			ExtAudioUpdateUI(hwnd);
+			return 0;
+		}
+		if (h != NULL && h == GetDlgItem(hwnd, IDC_SLD_AUDMIC))
+		{
+			SndSetVolume(&g_sndMic, (int)SendMessageA(h, TBM_GETPOS, 0, 0));
+			ExtAudioUpdateUI(hwnd);
+			return 0;
+		}
+		break;
+	}
+
+	case WM_IME_SETCONTEXT:
+		lParam &= ~(LPARAM)ISC_SHOWUICOMPOSITIONWINDOW;   /* 本机输入法不在远程画面上弹候选窗 */
+		break;
+
+	case WM_IME_STARTCOMPOSITION:
+	case WM_IME_COMPOSITION:
+		return 0;
+
+	case WM_CLOSE:
+		InterlockedExchange(&g_running, 0);
+		InterlockedExchange(&g_auto_reconnect, 0);
+		if (g_sock != INVALID_SOCKET)
+		{
+			SendCmdPacket(CMD_DISCONNECT, NULL, 0);
+			closesocket(g_sock);
+			g_sock = INVALID_SOCKET;
+		}
+		DestroyWindow(hwnd);
+		return 0;
+
+	case WM_DESTROY:
+		KillTimer(hwnd, 1);
+		EnterCriticalSection(&g_state_lock);
+		CacheFree();
+		LeaveCriticalSection(&g_state_lock);
+		PostQuitMessage(0);
+		return 0;
+	}
+	return DefWindowProcA(hwnd, msg, wParam, lParam);
+}
+
+int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow)
+{
+	InitializeCriticalSection(&g_send_lock);
+	InitializeCriticalSection(&g_state_lock);
+	InitializeCriticalSection(&g_cclip_lock);            /* v9: 剪贴板通道 */
+	g_cclip_last_seq = GetClipboardSequenceNumber();
+
+	LoadSettings();   /* v12: 先读 client.ini, 随后命令行参数可覆盖 */
+
+	/* 命令行: client.exe [IP] [端口] */
+	if (lpCmdLine != NULL && lpCmdLine[0] != 0)
+	{
+		char buf[256] = { 0 };
+		strncpy_s(buf, lpCmdLine, _TRUNCATE);
+		char* ctx = NULL;
+		char* tok = strtok_s(buf, " \t", &ctx);
+		if (tok != NULL)
+			strncpy_s(g_ip, tok, _TRUNCATE);
+		tok = strtok_s(NULL, " \t", &ctx);
+		if (tok != NULL)
+		{
+			int p = atoi(tok);
+			if (p > 0 && p < 65536)
+				g_port = p;
+		}
+	}
+
+	WSADATA wsaData;
+	WSAStartup(MAKEWORD(2, 2), &wsaData);
+
+	/* --dev "<子命令>": 无头执行设备命令(脚本/自测用, 不创建窗口) */
+	if (lpCmdLine != NULL && _strnicmp(lpCmdLine, "--dev", 5) == 0 &&
+		(lpCmdLine[5] == '\0' || lpCmdLine[5] == ' ' || lpCmdLine[5] == '\t'))
+	{
+		InterlockedExchange(&g_dev_headless, 1);
+		DevEnsureLock();
+		int rc = DevHeadlessMain(std::string(lpCmdLine + 5));
+		WSACleanup();
+		return rc;
+	}
+
+	WNDCLASSEXA wc;
+	memset(&wc, 0, sizeof(wc));
+	wc.cbSize = sizeof(wc);
+	wc.lpfnWndProc = MainProc;
+	wc.hInstance = hInstance;
+	wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+	wc.lpszClassName = MAIN_CLASS;
+	wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+	RegisterClassExA(&wc);
+
+	WNDCLASSEXA vc;
+	memset(&vc, 0, sizeof(vc));
+	vc.cbSize = sizeof(vc);
+	vc.style = CS_DBLCLKS;
+	vc.lpfnWndProc = ViewProc;
+	vc.hInstance = hInstance;
+	vc.hCursor = LoadCursor(NULL, IDC_ARROW);
+	vc.lpszClassName = VIEW_CLASS;
+	RegisterClassExA(&vc);
+
+	HWND hwnd = CreateWindowExA(0, MAIN_CLASS, "RemoteControl 控制端 v2.0 - 未连接",
+		WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1180, 820,
+		NULL, NULL, hInstance, NULL);
+	if (hwnd == NULL)
+	{
+		MessageBoxA(NULL, "创建窗口失败！", "错误", MB_OK | MB_ICONERROR);
+		return 0;
+	}
+	ShowWindow(hwnd, nCmdShow);
+	UpdateWindow(hwnd);
+
+	DWORD tid = 0;
+	HANDLE h;
+	h = CreateThread(NULL, 0, RecvThread, NULL, 0, &tid);      if (h) CloseHandle(h);
+	h = CreateThread(NULL, 0, HeartbeatThread, NULL, 0, &tid); if (h) CloseHandle(h);
+	h = CreateThread(NULL, 0, ScreenThread, NULL, 0, &tid);    if (h) CloseHandle(h);
+
+	MSG msg;
+	while (GetMessageA(&msg, NULL, 0, 0) > 0)
+	{
+		TranslateMessage(&msg);
+		DispatchMessageA(&msg);
+	}
+
+	WSACleanup();
+	return 0;
+}
